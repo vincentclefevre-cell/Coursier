@@ -288,6 +288,46 @@ function hourly(price, seconds, goal) {
   const rate = price / (seconds / 3600);
   return { rate, reached: Math.round(rate * 100) >= Math.round(goal * 100), minPrice: goal * seconds / 3600 };
 }
+/* Un 1 et un 7 étroits se confondent : le pied d'un 1 reste à droite, celui d'un 7 part vers la gauche.
+   lum(x, y) donne la clarté de l'image (texte sombre sur fond clair). Modifie les mots et renvoie ceux corrigés. */
+function fixDigits(words, lum, W, H) {
+  const fixed = [];
+  for (const w of words) {
+    if (!/^[(+]?\d[\d.,]*\s?€?[),]?$/.test(w.t) || !/[17]/.test(w.t)) continue;
+    const x0 = Math.max(0, w.x0 - 2), y0 = Math.max(0, w.y0 - 2), cw = Math.min(W, w.x1 + 2) - x0, ch = Math.min(H, w.y1 + 2) - y0;
+    let lo = 255, hi = 0;
+    for (let y = 0; y < ch; y++) for (let x = 0; x < cw; x++) { const v = lum(x + x0, y + y0); if (v < lo) lo = v; if (v > hi) hi = v; }
+    const ink = (x, y) => lum(x + x0, y + y0) < (lo + hi) / 2, seen = new Uint8Array(cw * ch), shapes = [];
+    for (let i = 0; i < cw * ch; i++) {
+      if (seen[i] || !ink(i % cw, i / cw | 0)) continue;
+      const todo = [i], pts = []; seen[i] = 1;
+      while (todo.length) {
+        const j = todo.pop(), x = j % cw, y = j / cw | 0; pts.push([x, y]);
+        for (const [a, b] of [[x - 1, y], [x + 1, y], [x, y - 1], [x, y + 1]])
+          if (a >= 0 && b >= 0 && a < cw && b < ch && !seen[b * cw + a] && ink(a, b)) { seen[b * cw + a] = 1; todo.push(b * cw + a); }
+      }
+      let l = cw, r = 0, t = ch, d = 0;
+      for (const [x, y] of pts) { l = Math.min(l, x); r = Math.max(r, x); t = Math.min(t, y); d = Math.max(d, y); }
+      shapes.push({ pts, l, w: r - l + 1, t, h: d - t + 1 });
+    }
+    const tall = Math.max(0, ...shapes.map(g => g.h));
+    const glyphs = shapes.filter(g => g.h >= 0.7 * tall).sort((a, b) => a.l - b.l);
+    if (w.t[0] === "(" || w.t[0] === "+") { if (glyphs.length > (w.t.match(/\d/g) || []).length) glyphs.shift(); }
+    const digits = w.t.match(/\d/g).length;
+    const extra = (w.t.match(/[€)]/g) || []).length;
+    if (glyphs.length < digits || glyphs.length > digits + extra) continue; // découpage incertain : on ne touche à rien
+    let k = 0;
+    const t = w.t.replace(/\d/g, c => {
+      const g = glyphs[k++];
+      if ((c !== "1" && c !== "7") || g.h < 16) return c;
+      const right = (from, to) => Math.max(...g.pts.filter(([, y]) => y >= g.t + from * g.h && y <= g.t + to * g.h).map(([x]) => x));
+      const shift = (right(0, 0.15) - right(0.85, 1)) / g.w;
+      return c === "1" && shift > 0.3 ? "7" : c === "7" && shift < 0.08 ? "1" : c;
+    });
+    if (t !== w.t) { fixed.push({ before: w.t, after: t }); w.t = t; }
+  }
+  return fixed;
+}
 /* Totaux d'une course, suppléments compris. */
 function offerStats(c, cfg) {
   const extras = c.extras || [], sum = k => extras.reduce((n, x) => n + (x[k] || 0), 0);
@@ -506,7 +546,11 @@ async function readFiles(files, done) {
       const { data } = await worker.recognize(canvas, {}, { blocks: true, text: true });
       const words = wordsOf(data);
       diag = JSON.stringify({ w: canvas.width, h: canvas.height, words }); $("raw").textContent = data.text;
-      done(parseOffer(words), canvas);
+      const pix = canvas.getContext("2d").getImageData(0, 0, canvas.width, canvas.height).data;
+      const fixed = fixDigits(words, (x, y) => pix[(y * canvas.width + x) * 4], canvas.width, canvas.height);
+      const offer = parseOffer(words);
+      if (fixed.length) offer.warnings.push("Chiffre ambigu corrigé d'après sa forme (" + fixed.map(f => f.before + " → " + f.after).join(", ") + ") : vérifiez.");
+      done(offer, canvas);
     }
     say("ocrMsg", "Lecture terminée. Vérifiez chaque course avec « Voir et corriger ».");
   } catch (e) {
