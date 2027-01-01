@@ -86,7 +86,6 @@ li{margin:5px 0}pre{white-space:pre-wrap;word-break:break-word;font-size:.75rem;
 <div class="mut sum"></div>
 <div class="when"></div>
 <label><input type="checkbox" class="take">Je la prends</label>
-<div class="live"></div>
 <details class="edit"><summary>Voir et corriger</summary>
 <div class="warn msg"></div><canvas class="crop" hidden></canvas>
 <button class="trim alt" hidden></button>
@@ -110,7 +109,7 @@ li{margin:5px 0}pre{white-space:pre-wrap;word-break:break-word;font-size:.75rem;
 <script id="logic">
 "use strict";
 const STREET = "(?:rue|avenue|av\\.?|boulevard|bd\\.?|all[ée]e|impasse|chemin|quai|route|place|square|passage|villa|sentier|cours|esplanade|parvis|r[ée]sidence|mail|voie)";
-const RE_POSTAL = /(^|\s)\d{5}(?=\s|,|$)/;
+const RE_POSTAL = /\S\s+\d{5}(?=\s|,|$)/;
 const RE_NUMSTREET = new RegExp("^\\W*\\d{1,4}\\s?(?:bis|ter|quater|[a-d])?\\b,?\\s+" + STREET + "(?=\\s|$)", "i");
 const RE_STREETSTART = /^\W*(?:rue|avenue|boulevard|all[ée]e|impasse|chemin|quai)\s/i;
 const RE_PRICE = /(\d{1,3}\s?[.,]\s?\d{2})\s*€|€\s*(\d{1,3}[.,]\d{2})/;
@@ -231,7 +230,7 @@ function parseOffer(words, platform = "auto") {
   const isClientLabel = s => /client[eè]le|livraison [àa] la|^client\b/i.test(s);
   const titleOf = k => { const t = items[k - 1]; return t && t.type === "other" && items[k].yc - t.yc < 3.5 * Math.max(t.h, items[k].h) ? t : null; };
   const addresses = items.map((it, k) => ({ it, title: it.type === "address" ? titleOf(k) : null })).filter(a => a.it.type === "address");
-  const marked = addresses.some(a => a.title && isClientLabel(a.title.text));
+  const marked = items.some(i => i.type === "other" && isClientLabel(i.text));
   let restos = marked ? addresses.filter(a => a.title && !isClientLabel(a.title.text)) : [];
   const head = marked ? restos[0] : addresses[0];
   let n = head && head.title && !isClientLabel(head.title.text) ? head.title : null;
@@ -240,7 +239,7 @@ function parseOffer(words, platform = "auto") {
     out.name = n.text;
     let ws = n.words;
     const prev = items[items.indexOf(n) - 1];
-    if (prev && prev.type === "other" && !isClientLabel(prev.text) && n.yc - prev.yc < 1.8 * n.h && Math.abs(prev.h - n.h) < 0.2 * n.h) { out.name = prev.text + " " + out.name; ws = prev.words.concat(ws); }
+    if (prev && prev.type === "other" && !isClientLabel(prev.text) && n.yc - prev.yc < 2.1 * Math.max(n.h, prev.h) && Math.abs(prev.h - n.h) < 0.35 * Math.max(n.h, prev.h)) { out.name = prev.text + (prev.text.endsWith("-") ? "" : " ") + out.name; ws = prev.words.concat(ws); }
     if (!marked && addresses.length >= 2 && out.platform !== "uber" && head.title === n) {
       restos = [head];
       if (out.platform === "auto") out.warnings.push("Vérifiez que la première adresse est bien celle du restaurant.");
@@ -255,7 +254,8 @@ function parseOffer(words, platform = "auto") {
   out.restaurantAddress = restos.map(clean).join(" ; ");
   if (out.platform === "auto") out.platform = /livraison group|mise en relation/i.test(all) ? "uber" : marked ? "deliveroo" : "auto";
   out.clients = addresses.filter(a => !restos.some(r => r.it === a.it)).map(clean);
-  if (!out.clients.length) out.warnings.push("Adresse client non reconnue : saisissez-la. Aucune adresse n'a été inventée.");
+  if (!out.clients.length && marked) out.warnings.push("Adresse client cachée ou illisible : faites défiler l'offre pour la voir en entier et refaites la capture, ou saisissez-la.");
+  else if (!out.clients.length) out.warnings.push("Adresse client non reconnue : saisissez-la. Aucune adresse n'a été inventée.");
   return out;
 }
 
@@ -492,24 +492,6 @@ function refresh() {
     q(".title").textContent = c.name || "Restaurant à préciser";
     q(".sum").textContent = eur(t.price) + " · " + dec(t.km) + " km · " + fmt(t.seconds) + " · " + t.nClients + " client(s)" + (t.hidden ? " · " + t.hidden + " adresse(s) non affichée(s)" : "");
     q(".when").textContent = c.added ? "Ajoutée à " + hm(c.added) + (t.ok ? " · fin estimée vers " + hm(c.added + t.seconds * 1000) : "") : "";
-    const live = q(".live"); live.textContent = "";
-    if (c.take) {
-      const done = c.delivered || (c.delivered = []);
-      if (!done.length) {
-        const l = document.createElement("label"), box = document.createElement("input");
-        box.type = "checkbox"; box.checked = !!c.picked; box.onchange = () => { c.picked = box.checked; invalidate(); refresh(); };
-        l.append(box, "Commande récupérée"); live.append(l);
-      }
-      c.clients.filter(a => !done.includes(a)).forEach(a => {
-        const b = document.createElement("button"); b.className = "alt"; b.textContent = "✅ Livré : " + a;
-        b.onclick = () => {
-          done.push(a); c.picked = true;
-          if (c.clients.every(x => done.includes(x)) && !offerStats(c, cfg()).hidden) { courses = courses.filter(x => x !== c); c.el.remove(); }
-          invalidate(); refresh();
-        };
-        live.append(b);
-      });
-    }
     const ul = q(".extras"); ul.textContent = "";
     c.extras.forEach((x, k) => {
       const li = document.createElement("li"), b = document.createElement("button");
@@ -691,12 +673,11 @@ async function draw(points, shapes) {
 /* Ce qu'il reste à faire pour les courses choisies, depuis le point donné. */
 async function plan(list, from, s) {
   const stops = [];
-  let nResto = 0, nClients = 0, price = 0, hidden = 0, started = false;
+  let nResto = 0, nClients = 0, price = 0, hidden = 0;
   for (const c of list) {
-    const t = offerStats(c, s), done = c.delivered || [];
-    price += t.price; hidden += t.hidden; if (c.picked || done.length) started = true; else nResto += t.nResto;
-    nClients += Math.max(0, t.nClients - done.length);
-    for (const a of c.clients.filter(a => !done.includes(a))) {
+    const t = offerStats(c, s);
+    price += t.price; hidden += t.hidden; nResto += t.nResto; nClients += t.nClients;
+    for (const a of c.clients) {
       const p = await resolve(a, "Client de " + (c.name || "la course")); if (!p) return null;
       stops.push({ ...p, who: (c.name || "Course") + ", " + a });
     }
@@ -708,7 +689,7 @@ async function plan(list, from, s) {
   try { ({ trip } = await getJSON("https://valhalla1.openstreetmap.de/route?json=" + encodeURIComponent(JSON.stringify(req)))); }
   catch (e) { e.points = points; throw e; }
   const km = trip.legs.reduce((n, l) => n + l.summary.length, 0);
-  return { order, points, trip, km, price, nResto, nClients, hidden, started, seconds: km / s.speed * 3600 + (nResto * s.waitR + nClients * s.waitC) * 60 };
+  return { order, points, trip, km, price, nResto, nClients, hidden, seconds: km / s.speed * 3600 + (nResto * s.waitR + nClients * s.waitC) * 60 };
 }
 $("go").onclick = async () => {
   if (planning) { clearTimeout(recalcTimer); recalcTimer = setTimeout(() => $("go").click(), 1500); return; }
@@ -723,7 +704,7 @@ $("go").onclick = async () => {
     const from = gpsPoint || await resolve(start, "Départ"); if (!from) return;
     say("routeMsg", "Calcul de l'itinéraire…");
     const now = await plan(taken, from, s);
-    if (!now) return say("routeMsg", $("choices").textContent ? "Choisissez le bon lieu ci-dessous." : "Aucun client restant à livrer.");
+    if (!now) return say("routeMsg", $("choices").textContent ? "Choisissez le bon lieu ci-dessous." : "Aucune adresse client à livrer.");
     // Course ajoutée en route : même position, avec et sans elle, pour voir ce qu'elle rapporte.
     const added = last ? taken.filter(c => !last.ids.includes(c.id)) : [], kept = taken.filter(c => !added.includes(c));
     let extra = "";
@@ -745,9 +726,9 @@ $("go").onclick = async () => {
       leg.maneuvers.forEach(m => li("turns", m.instruction));
     });
     const rate = now.price / (now.seconds / 3600);
-    $("total").textContent = now.started ? "Reste " + fmt(now.seconds) : eur(rate) + " / h";
+    $("total").textContent = eur(rate) + " / h";
     li("steps", "Fin estimée vers " + hm(Date.now() + now.seconds * 1000));
-    li("steps", "Total restant : " + fmt(now.seconds) + ", " + dec(now.km) + " km, " + eur(now.price) + " en cours." + (now.started ? "" : rate >= s.goal ? " Objectif atteint." : " Sous l'objectif."));
+    li("steps", "Total : " + fmt(now.seconds) + ", " + dec(now.km) + " km, " + eur(now.price) + ". " + (rate >= s.goal ? "Objectif atteint." : "Sous l'objectif."));
     $("result").hidden = false;
     say("routeMsg", extra + (now.hidden ? now.hidden + " adresse(s) non affichée(s) sur les offres : l'estimation est trop optimiste." : ""));
     active = true; last = { ids: taken.map(c => c.id) };
