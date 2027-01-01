@@ -24,6 +24,8 @@ details{margin-top:8px}summary{padding:6px 0;font-weight:600;color:var(--road)}
 .box,.course{background:var(--card);border-radius:12px;padding:12px;margin:10px 0}
 #list{display:flex;flex-direction:column}
 .course{border:3px solid var(--line)}.course.yes{border-color:var(--yes)}.course.no{border-color:var(--no)}
+.course{position:relative}.course>div:first-of-type{padding-right:48px}
+button.cross{position:absolute;top:6px;right:6px;width:44px;margin:0;background:transparent;color:var(--mut);font-size:1.3rem}
 .rate{font-size:2rem;font-weight:800}
 .tag{display:inline-block;border-radius:6px;padding:2px 8px;font-size:.85rem;font-weight:700;color:#fff;background:#56646f}
 .yes .tag.v{background:var(--yes)}.no .tag.v{background:var(--no)}
@@ -49,15 +51,17 @@ li{margin:5px 0}pre{white-space:pre-wrap;word-break:break-word;font-size:.75rem;
 <div class="row"><div><label for="waitR">Par restaurant (min)</label><input id="waitR" inputmode="numeric" value="8"></div>
 <div><label for="waitC">Par client (min)</label><input id="waitC" inputmode="numeric" value="3"></div></div>
 </details>
+<div class="box">
+<label for="start">Départ</label><input id="start" autocomplete="off">
+<button id="gps" class="alt">📍 Suivre ma position</button>
+<div id="gpsMsg" class="msg" aria-live="polite"></div>
+</div>
 <h2 id="listTitle">Mes courses</h2>
 <p id="empty" class="mut">Ajoutez une ou plusieurs captures : la plus rentable apparaîtra en premier.</p>
 <div id="list"></div>
 <section id="tour" class="box" hidden>
 <h2>Ma tournée</h2>
 <p id="tourSum"></p>
-<label for="start">Départ</label><input id="start" autocomplete="off">
-<button id="gps" class="alt">📍 Utiliser ma position</button>
-<div id="gpsMsg" class="msg" aria-live="polite"></div>
 <button id="go">Calculer l'itinéraire</button>
 <div id="routeMsg" class="msg" aria-live="polite"></div>
 <div id="choices"></div>
@@ -75,6 +79,7 @@ li{margin:5px 0}pre{white-space:pre-wrap;word-break:break-word;font-size:.75rem;
 </main>
 <template id="tpl">
 <article class="course">
+<button type="button" class="cross" aria-label="Effacer cette course">✕</button>
 <div><span class="tag app"></span> <span class="tag v"></span></div>
 <div class="rate"></div>
 <strong class="title"></strong>
@@ -437,7 +442,7 @@ function addCourse(data) {
   if (c.suggestion) { const b = q(".trim"); b.hidden = false; b.textContent = "Utiliser « " + c.suggestion + " »"; b.onclick = () => { c.name = q('[data-f="name"]').value = c.suggestion; b.hidden = true; refresh(); }; }
   q(".take").checked = c.take;
   q(".take").onchange = e => { c.take = e.target.checked; invalidate(); refresh(); };
-  q(".del").onclick = () => { if (!confirm("Supprimer cette course ?")) return; courses = courses.filter(x => x !== c); el.remove(); invalidate(); refresh(); };
+  q(".cross").onclick = q(".del").onclick = () => { if (!confirm("Supprimer cette course ?")) return; courses = courses.filter(x => x !== c); el.remove(); invalidate(); refresh(); };
   const draft = () => ({ price: num(q(".xp").value), km: num(q(".xk").value), nResto: Math.round(num(q(".xr").value)), nClients: Math.round(num(q(".xc").value)), address: q(".xa").value.trim() });
   const verdict = () => {
     const x = draft(), v = q(".verdict"), s = cfg();
@@ -587,19 +592,42 @@ function choose(box, title, list, pick) {
   $(box).append(d);
 }
 /* ---------- Itinéraire ---------- */
-/* ---------- GPS ---------- */
-let gpsPoint = null;
-$("start").oninput = () => gpsPoint = null;
-$("gps").onclick = () => {
-  if (!window.isSecureContext || !navigator.geolocation) return say("gpsMsg", "Le GPS exige une page en https. Hébergez ce fichier en ligne, ou saisissez l'adresse de départ.");
-  say("gpsMsg", "Recherche de la position…");
-  const ok = p => { gpsPoint = { lat: p.coords.latitude, lon: p.coords.longitude, label: "Ma position" }; $("start").value = "Ma position"; say("gpsMsg", "Position trouvée (précision " + Math.round(p.coords.accuracy) + " m)."); };
-  const ko = e => say("gpsMsg", e.code === 1
-    ? "Accès refusé. Sur iPhone : Réglages > Confidentialité et sécurité > Service de localisation (activé) > Sites Safari > « Lorsque l'app est active ». Puis, dans Safari, menu de la page > Réglages du site web > Position > Autoriser. Rechargez la page."
-    : "Position indisponible. Placez-vous près d'une fenêtre ou dehors et réessayez, ou saisissez l'adresse.");
-  navigator.geolocation.getCurrentPosition(ok, e => e.code === 1 ? ko(e) : navigator.geolocation.getCurrentPosition(ok, ko, { timeout: 20000, maximumAge: 60000 }), { enableHighAccuracy: true, timeout: 10000 });
-};
+/* ---------- GPS : position relue toutes les 15 secondes tant que la page est à l'écran ---------- */
+let gpsPoint = null, tracking = false, timer = 0, round = 0, me = null;
+const GPS_LABEL = "📍 Suivre ma position", GPS_STOP = "⏹ Arrêter le suivi";
+function showMe() {
+  if (!map || !gpsPoint) return;
+  if (!me) me = L.circleMarker([gpsPoint.lat, gpsPoint.lon], { radius: 8, color: "#fff", weight: 3, fillColor: "#1a73e8", fillOpacity: 1 }).addTo(map);
+  else me.setLatLng([gpsPoint.lat, gpsPoint.lon]);
+}
+function stopTracking(message) {
+  tracking = false; round++; clearTimeout(timer); $("gps").textContent = GPS_LABEL; store.set("track", false); say("gpsMsg", message);
+}
+function locate() {
+  clearTimeout(timer);
+  if (!tracking || document.hidden) return;
+  const mine = ++round, next = () => { timer = setTimeout(locate, 15000); };
+  navigator.geolocation.getCurrentPosition(p => {
+    if (mine !== round) return;
+    gpsPoint = { lat: p.coords.latitude, lon: p.coords.longitude, label: "Ma position" };
+    $("start").value = "Ma position";
+    say("gpsMsg", "Position à " + new Date().toLocaleTimeString("fr-FR") + " (précision " + Math.round(p.coords.accuracy) + " m).");
+    showMe(); next();
+  }, e => {
+    if (mine !== round) return;
+    if (e.code === 1) return stopTracking("Accès refusé. Sur iPhone : Réglages > Confidentialité et sécurité > Service de localisation (activé) > Sites Safari > « Lorsque l'app est active ». Puis, dans Safari, menu de la page > Réglages du site web > Position > Autoriser. Rechargez la page.");
+    say("gpsMsg", "Position momentanément indisponible, nouvel essai dans 15 secondes."); next();
+  }, { enableHighAccuracy: true, timeout: 12000, maximumAge: 5000 });
+}
+function startTracking() {
+  if (!window.isSecureContext || !navigator.geolocation) return say("gpsMsg", "Le GPS exige une page en https. Saisissez l'adresse de départ.");
+  tracking = true; $("gps").textContent = GPS_STOP; store.set("track", true); say("gpsMsg", "Recherche de la position…"); locate();
+}
+$("gps").onclick = () => tracking ? stopTracking("Suivi arrêté.") : startTracking();
+$("start").oninput = () => { if (tracking) stopTracking(""); gpsPoint = null; };
+document.addEventListener("visibilitychange", () => { if (!document.hidden) locate(); else clearTimeout(timer); });
 
+/* ---------- Itinéraire ---------- */
 const picked = new Map();
 async function resolve(q, label) {
   if (picked.has(q)) return picked.get(q);
@@ -628,7 +656,7 @@ async function draw(points, shapes) {
     layer = L.featureGroup().addTo(map);
     shapes.forEach(s => L.polyline(s, { weight: 5 }).addTo(layer));
     points.forEach((p, i) => L.circleMarker([p.lat, p.lon], { radius: 9 }).bindTooltip(String(i + 1), { permanent: true }).addTo(layer));
-    map.invalidateSize(); map.fitBounds(layer.getBounds().pad(0.1));
+    map.invalidateSize(); map.fitBounds(layer.getBounds().pad(0.1)); showMe();
   } catch (e) { el.style.height = "auto"; el.textContent = "Carte non affichée (" + e.message + "). La durée et les étapes restent valables."; }
 }
 $("go").onclick = async () => {
@@ -685,6 +713,7 @@ function mapsLink(p) {
   $("gmaps").textContent = ""; $("gmaps").append(a);
 }
 
+if (store.get("track")) startTracking();
 (store.get("courses") || []).forEach(({ id, ...c }) => addCourse(c));
 refresh();
 </script>
