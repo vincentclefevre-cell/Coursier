@@ -84,7 +84,9 @@ li{margin:5px 0}pre{white-space:pre-wrap;word-break:break-word;font-size:.75rem;
 <div class="rate"></div>
 <strong class="title"></strong>
 <div class="mut sum"></div>
+<div class="when"></div>
 <label><input type="checkbox" class="take">Je la prends</label>
+<div class="live"></div>
 <details class="edit"><summary>Voir et corriger</summary>
 <div class="warn msg"></div><canvas class="crop" hidden></canvas>
 <button class="trim alt" hidden></button>
@@ -416,15 +418,22 @@ const num = v => { const n = parseFloat(String(v).replace(",", ".")); return n >
 const eur = v => v.toFixed(2).replace(".", ",") + " €";
 const dec = v => v.toFixed(1).replace(".", ",");
 const fmt = s => { const m = Math.round(s / 60); return m < 60 ? m + " min" : Math.floor(m / 60) + " h " + String(m % 60).padStart(2, "0"); };
+const hm = ms => new Date(ms).toLocaleTimeString("fr-FR", { hour: "2-digit", minute: "2-digit" });
 const store = { get(k) { try { return JSON.parse(localStorage.getItem(k)); } catch { return null; } }, set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch { /* aperçu : pas de mémoire */ } } };
 const cfg = () => ({ goal: num($("goal").value), speed: Math.min(45, Math.max(5, num($("speed").value) || 30)), waitR: num($("waitR").value), waitC: num($("waitC").value) });
 
 /* ---------- Courses ---------- */
 let courses = [], nextId = 1;
 const save = () => store.set("courses", courses.map(({ el, crop, ...c }) => c));
-function invalidate() { $("result").hidden = true; $("choices").textContent = ""; say("routeMsg"); }
+let active = false, recalcTimer = 0, last = null, planning = false;
+/* Dès qu'un itinéraire est en cours, tout changement le recalcule depuis la position actuelle. */
+function invalidate() {
+  $("result").hidden = true; $("choices").textContent = ""; say("routeMsg"); clearTimeout(recalcTimer);
+  if (active) { say("routeMsg", "Mise à jour de la tournée…"); recalcTimer = setTimeout(() => $("go").click(), 1500); }
+}
 function addCourse(data) {
   const c = { id: nextId++, app: "", name: "", price: 0, km: 0, stops: 0, nResto: 1, clients: [], extras: [], warn: "", suggestion: "", take: false, ...data };
+  if (!data) c.added = Date.now(); else if (!("added" in c) && !data.id) c.added = Date.now();
   const el = $("tpl").content.firstElementChild.cloneNode(true), q = s => el.querySelector(s);
   c.el = el; courses.push(c);
   el.querySelectorAll("[data-f]").forEach(i => {
@@ -482,6 +491,25 @@ function refresh() {
     q(".rate").textContent = t.ok ? eur(rate) + " / h" : "Prix ou distance ?";
     q(".title").textContent = c.name || "Restaurant à préciser";
     q(".sum").textContent = eur(t.price) + " · " + dec(t.km) + " km · " + fmt(t.seconds) + " · " + t.nClients + " client(s)" + (t.hidden ? " · " + t.hidden + " adresse(s) non affichée(s)" : "");
+    q(".when").textContent = c.added ? "Ajoutée à " + hm(c.added) + (t.ok ? " · fin estimée vers " + hm(c.added + t.seconds * 1000) : "") : "";
+    const live = q(".live"); live.textContent = "";
+    if (c.take) {
+      const done = c.delivered || (c.delivered = []);
+      if (!done.length) {
+        const l = document.createElement("label"), box = document.createElement("input");
+        box.type = "checkbox"; box.checked = !!c.picked; box.onchange = () => { c.picked = box.checked; invalidate(); refresh(); };
+        l.append(box, "Commande récupérée"); live.append(l);
+      }
+      c.clients.filter(a => !done.includes(a)).forEach(a => {
+        const b = document.createElement("button"); b.className = "alt"; b.textContent = "✅ Livré : " + a;
+        b.onclick = () => {
+          done.push(a); c.picked = true;
+          if (c.clients.every(x => done.includes(x)) && !offerStats(c, cfg()).hidden) { courses = courses.filter(x => x !== c); c.el.remove(); }
+          invalidate(); refresh();
+        };
+        live.append(b);
+      });
+    }
     const ul = q(".extras"); ul.textContent = "";
     c.extras.forEach((x, k) => {
       const li = document.createElement("li"), b = document.createElement("button");
@@ -499,6 +527,7 @@ function refresh() {
   $("empty").hidden = courses.length > 0;
   const taken = courses.filter(c => c.take);
   $("tour").hidden = !taken.length;
+  if (!taken.length) { active = false; last = null; clearTimeout(recalcTimer); }
   $("tourSum").textContent = taken.length + " course(s) choisie(s) : " + eur(taken.reduce((n, c) => n + offerStats(c, s).price, 0));
   save();
 }
@@ -611,7 +640,7 @@ function locate() {
     if (mine !== round) return;
     gpsPoint = { lat: p.coords.latitude, lon: p.coords.longitude, label: "Ma position" };
     $("start").value = "Ma position";
-    say("gpsMsg", "Position à " + new Date().toLocaleTimeString("fr-FR") + " (précision " + Math.round(p.coords.accuracy) + " m).");
+    say("gpsMsg", "🕒 Dernière actualisation GPS : " + new Date().toLocaleTimeString("fr-FR") + " (précision " + Math.round(p.coords.accuracy) + " m).");
     showMe(); next();
   }, e => {
     if (mine !== round) return;
@@ -659,50 +688,76 @@ async function draw(points, shapes) {
     map.invalidateSize(); map.fitBounds(layer.getBounds().pad(0.1)); showMe();
   } catch (e) { el.style.height = "auto"; el.textContent = "Carte non affichée (" + e.message + "). La durée et les étapes restent valables."; }
 }
+/* Ce qu'il reste à faire pour les courses choisies, depuis le point donné. */
+async function plan(list, from, s) {
+  const stops = [];
+  let nResto = 0, nClients = 0, price = 0, hidden = 0, started = false;
+  for (const c of list) {
+    const t = offerStats(c, s), done = c.delivered || [];
+    price += t.price; hidden += t.hidden; if (c.picked || done.length) started = true; else nResto += t.nResto;
+    nClients += Math.max(0, t.nClients - done.length);
+    for (const a of c.clients.filter(a => !done.includes(a))) {
+      const p = await resolve(a, "Client de " + (c.name || "la course")); if (!p) return null;
+      stops.push({ ...p, who: (c.name || "Course") + ", " + a });
+    }
+  }
+  if (!stops.length) return null;
+  const order = bestOrder(from, stops), points = [from, ...order];
+  const req = { locations: points.map(p => ({ lat: p.lat, lon: p.lon })), costing: "motor_scooter", costing_options: { motor_scooter: { top_speed: 45 } }, language: "fr-FR", units: "kilometers" };
+  let trip;
+  try { ({ trip } = await getJSON("https://valhalla1.openstreetmap.de/route?json=" + encodeURIComponent(JSON.stringify(req)))); }
+  catch (e) { e.points = points; throw e; }
+  const km = trip.legs.reduce((n, l) => n + l.summary.length, 0);
+  return { order, points, trip, km, price, nResto, nClients, hidden, started, seconds: km / s.speed * 3600 + (nResto * s.waitR + nClients * s.waitC) * 60 };
+}
 $("go").onclick = async () => {
+  if (planning) { clearTimeout(recalcTimer); recalcTimer = setTimeout(() => $("go").click(), 1500); return; }
   $("choices").textContent = ""; $("result").hidden = true; say("routeMsg");
   const s = cfg(), taken = courses.filter(c => c.take), start = $("start").value.trim();
-  if (!start) return say("routeMsg", "Indiquez un départ ou utilisez votre position.");
+  if (!start) return say("routeMsg", "Indiquez un départ ou suivez votre position.");
   if (!taken.length) return say("routeMsg", "Cochez au moins une course.");
   const empty = taken.find(c => !c.clients.length);
   if (empty) return say("routeMsg", "Ajoutez l'adresse client de « " + (empty.name || "Course") + " ».");
-  $("go").disabled = true;
-  let points = [];
+  planning = true; $("go").disabled = true;
   try {
     const from = gpsPoint || await resolve(start, "Départ"); if (!from) return;
-    const stops = [];
-    for (const c of taken) for (const a of c.clients) {
-      const p = await resolve(a, "Client de " + (c.name || "la course")); if (!p) return;
-      stops.push({ ...p, who: (c.name || "Course") + ", " + a });
-    }
-    const order = bestOrder(from, stops);
-    points = [from, ...order];
     say("routeMsg", "Calcul de l'itinéraire…");
-    const req = { locations: points.map(p => ({ lat: p.lat, lon: p.lon })), costing: "motor_scooter", costing_options: { motor_scooter: { top_speed: 45 } }, language: "fr-FR", units: "kilometers" };
-    const { trip } = await getJSON("https://valhalla1.openstreetmap.de/route?json=" + encodeURIComponent(JSON.stringify(req)));
-    const all = taken.map(c => offerStats(c, s)), total = k => all.reduce((n, t) => n + t[k], 0);
+    const now = await plan(taken, from, s);
+    if (!now) return say("routeMsg", $("choices").textContent ? "Choisissez le bon lieu ci-dessous." : "Aucun client restant à livrer.");
+    // Course ajoutée en route : même position, avec et sans elle, pour voir ce qu'elle rapporte.
+    const added = last ? taken.filter(c => !last.ids.includes(c.id)) : [], kept = taken.filter(c => !added.includes(c));
+    let extra = "";
+    if (added.length && kept.length) try {
+      await new Promise(r => setTimeout(r, 1100));
+      const before = await plan(kept, from, s);
+      if (before) {
+        const secs = Math.max(60, now.seconds - before.seconds), gain = now.price - before.price, rate = gain / (secs / 3600);
+        extra = "Course ajoutée : +" + eur(gain) + " pour " + fmt(secs) + " de plus, soit " + eur(rate) + " par heure (" + (rate >= s.goal ? "objectif atteint" : "sous l'objectif") + "). Détour par son restaurant non compté. ";
+      }
+    } catch { extra = "Apport de la nouvelle course non calculé. "; }
     const li = (id, v) => { const e = document.createElement("li"); e.textContent = v; $(id).append(e); };
     $("steps").textContent = $("turns").textContent = "";
-    li("steps", "Attente restaurants (" + total("nResto") + ") : " + fmt(total("nResto") * s.waitR * 60));
-    let km = 0, seconds = total("nResto") * s.waitR * 60 + total("nClients") * s.waitC * 60;
-    trip.legs.forEach((leg, i) => {
-      const ride = leg.summary.length / s.speed * 3600; km += leg.summary.length; seconds += ride;
-      li("steps", order[i].who + " : " + fmt(ride) + ", " + dec(leg.summary.length) + " km (" + dec(km) + " km depuis le départ), puis " + s.waitC + " min de remise");
+    li("steps", "Attente restaurants (" + now.nResto + ") : " + fmt(now.nResto * s.waitR * 60));
+    let km = 0;
+    now.trip.legs.forEach((leg, i) => {
+      km += leg.summary.length;
+      li("steps", now.order[i].who + " : " + fmt(leg.summary.length / s.speed * 3600) + ", " + dec(leg.summary.length) + " km (" + dec(km) + " km depuis ici), puis " + s.waitC + " min de remise");
       leg.maneuvers.forEach(m => li("turns", m.instruction));
     });
-    const price = total("price"), rate = price / (seconds / 3600);
-    $("total").textContent = eur(rate) + " / h";
-    const hidden = total("hidden");
-    li("steps", "Total : " + fmt(seconds) + ", " + dec(km) + " km, " + eur(price) + ". " + (rate >= s.goal ? "Objectif atteint." : "Sous l'objectif."));
+    const rate = now.price / (now.seconds / 3600);
+    $("total").textContent = now.started ? "Reste " + fmt(now.seconds) : eur(rate) + " / h";
+    li("steps", "Fin estimée vers " + hm(Date.now() + now.seconds * 1000));
+    li("steps", "Total restant : " + fmt(now.seconds) + ", " + dec(now.km) + " km, " + eur(now.price) + " en cours." + (now.started ? "" : rate >= s.goal ? " Objectif atteint." : " Sous l'objectif."));
     $("result").hidden = false;
-    say("routeMsg", hidden ? hidden + " adresse(s) non affichée(s) sur les offres : l'itinéraire et le gain horaire sont trop optimistes." : "");
-    mapsLink(points);
-    await draw(points, trip.legs.map(l => decode(l.shape)));
+    say("routeMsg", extra + (now.hidden ? now.hidden + " adresse(s) non affichée(s) sur les offres : l'estimation est trop optimiste." : ""));
+    active = true; last = { ids: taken.map(c => c.id) };
+    mapsLink(now.points);
+    await draw(now.points, now.trip.legs.map(l => decode(l.shape)));
   } catch (e) {
     const net = e instanceof TypeError ? "service injoignable (connexion ?)" : e.message;
-    if (points.length > 1) say("routeMsg", "Calcul impossible : " + net + ".", gmapsURL(points), "Ouvrir dans Google Maps (vérifiez : pas de voie rapide)");
+    if (e.points) say("routeMsg", "Calcul impossible : " + net + ".", gmapsURL(e.points), "Ouvrir dans Google Maps (vérifiez : pas de voie rapide)");
     else say("routeMsg", "Calcul impossible : " + net);
-  } finally { $("go").disabled = false; }
+  } finally { planning = false; $("go").disabled = false; }
 };
 function gmapsURL(p) {
   const c = x => x.lat + "," + x.lon;
@@ -714,7 +769,7 @@ function mapsLink(p) {
 }
 
 if (store.get("track")) startTracking();
-(store.get("courses") || []).forEach(({ id, ...c }) => addCourse(c));
+(store.get("courses") || []).forEach(({ id, ...c }) => addCourse({ added: 0, ...c }));
 refresh();
 </script>
 </body>
